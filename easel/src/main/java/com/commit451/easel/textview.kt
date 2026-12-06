@@ -1,7 +1,9 @@
 package com.commit451.easel
 
 import android.graphics.PorterDuff
+import android.graphics.PorterDuffColorFilter
 import android.graphics.drawable.Drawable
+import android.os.Build
 import androidx.annotation.ColorInt
 import androidx.core.content.ContextCompat
 import android.widget.TextView
@@ -21,7 +23,7 @@ fun TextView.tint(@ColorInt color: Int) {
 }
 
 /**
- * Tints the cursor color of the EditText. Kinda hacky using reflection, but it gets the job done.
+ * Tints the cursor using the public API on Android 10+, with a legacy reflection fallback.
  * http://stackoverflow.com/questions/25996032/how-to-change-programatically-edittext-cursor-color-in-android
  *
  * @param color    color to change the cursor to
@@ -29,20 +31,26 @@ fun TextView.tint(@ColorInt color: Int) {
  */
 fun TextView.tintCursor(@ColorInt color: Int): Boolean {
     try {
-        val fCursorDrawableRes = TextView::class.java.getDeclaredField("mCursorDrawableRes")
-        fCursorDrawableRes.isAccessible = true
-        val mCursorDrawableRes = fCursorDrawableRes.getInt(this)
-        val fEditor = ReflectionUtil.getEditorField()
-        val editor = fEditor.get(this)
-        val clazz = editor.javaClass
-        val fCursorDrawable = clazz.getDeclaredField("mCursorDrawable")
-        fCursorDrawable.isAccessible = true
-        val drawables = arrayOfNulls<Drawable>(2)
-        drawables[0] = ContextCompat.getDrawable(this.context, mCursorDrawableRes)
-        drawables[0]?.setColorFilter(color, PorterDuff.Mode.SRC_IN)
-        drawables[1] = ContextCompat.getDrawable(this.context, mCursorDrawableRes)
-        drawables[1]?.setColorFilter(color, PorterDuff.Mode.SRC_IN)
-        fCursorDrawable.set(editor, drawables)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val cursor = textCursorDrawable?.mutate() ?: return false
+            cursor.colorFilter = PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN)
+            textCursorDrawable = cursor
+        } else {
+            val fCursorDrawableRes = TextView::class.java.getDeclaredField("mCursorDrawableRes")
+            fCursorDrawableRes.isAccessible = true
+            val mCursorDrawableRes = fCursorDrawableRes.getInt(this)
+            val fEditor = ReflectionUtil.getEditorField()
+            val editor = fEditor.get(this)
+            val clazz = editor.javaClass
+            val fCursorDrawable = clazz.getDeclaredField("mCursorDrawable")
+            fCursorDrawable.isAccessible = true
+            val drawables = arrayOfNulls<Drawable>(2)
+            drawables[0] = ContextCompat.getDrawable(this.context, mCursorDrawableRes)
+            drawables[0]?.colorFilter = PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN)
+            drawables[1] = ContextCompat.getDrawable(this.context, mCursorDrawableRes)
+            drawables[1]?.colorFilter = PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN)
+            fCursorDrawable.set(editor, drawables)
+        }
     } catch (e: Exception) {
         return false
     }
