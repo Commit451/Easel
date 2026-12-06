@@ -30,8 +30,263 @@ jobs:
       - name: Validate Gradle Wrapper
         uses: gradle/actions/wrapper-validation@v6.4.1
 
+      - name: Verify wrapper regeneration on CI
+        env:
+          RELEASE_SIGNING_ENABLED: "false"
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+
+          paths = [Path(name) for name in (
+              "gradlew", "gradlew.bat", "gradle/wrapper/gradle-wrapper.properties",
+              "gradle/wrapper/gradle-wrapper.jar",
+          )]
+          committed = {path: path.read_bytes() for path in paths}
+          properties = dict(
+              line.split("=", 1)
+              for line in paths[2].read_text().splitlines()
+              if line and not line.startswith("#")
+          )
+          url = properties["distributionUrl"].replace(r"\:", ":")
+          distribution = re.fullmatch(
+              r"https://services\.gradle\.org/distributions/gradle-(\d+(?:\.\d+)+)-(all|bin)\.zip",
+              url,
+          )
+          assert distribution, "Unexpected wrapper distribution URL"
+          checksum = properties["distributionSha256Sum"]
+          assert re.fullmatch(r"[0-9a-f]{64}", checksum), "Invalid distribution checksum"
+          subprocess.run([
+              "./gradlew", "wrapper", "--gradle-version", distribution[1],
+              "--distribution-type", distribution[2],
+              "--gradle-distribution-sha256-sum", checksum,
+              "--rerun-tasks", "--warning-mode", "all",
+              "-Dorg.gradle.java.installations.paths="
+              + os.environ["JAVA_HOME_17_X64"] + "," + os.environ["JAVA_HOME"],
+          ], check=True)
+          for path, before in committed.items():
+              after = path.read_bytes()
+              if path.suffix != ".jar":
+                  before = before.replace(b"\r\n", b"\n")
+                  after = after.replace(b"\r\n", b"\n")
+              assert before == after, f"Wrapper regeneration differs: {path}"
+          print(f"Wrapper regeneration: {len(paths)} files match (text EOLs normalized)")
+          PY
+
+      - name: Prepare isolated verification directories
+        run: |
+          maven_repo=$(mktemp -d "${RUNNER_TEMP}/easel-maven.XXXXXX")
+          consumer_dir=$(mktemp -d "${RUNNER_TEMP}/easel-consumer.XXXXXX")
+          printf 'MAVEN_REPO=%s\nCONSUMER_DIR=%s\n' "$maven_repo" "$consumer_dir" >> "$GITHUB_ENV"
+
       - name: Build
-        run: >-
-          ./gradlew clean build :app:bundleRelease :app:lintRelease :easel:lintRelease
-          --warning-mode all
-          -Dorg.gradle.java.installations.paths="${JAVA_HOME_17_X64},${JAVA_HOME}"
+        env:
+          RELEASE_SIGNING_ENABLED: "false"
+        run: |
+          options=(
+            --warning-mode all
+            "-Dorg.gradle.java.installations.paths=${JAVA_HOME_17_X64},${JAVA_HOME}"
+            "-Dmaven.repo.local=${MAVEN_REPO}"
+          )
+          ./gradlew clean build check :app:bundleRelease :app:lintRelease :easel:lintRelease \
+            publishToMavenLocal buildEnvironment :easel:buildEnvironment \
+            :app:dependencies --configuration releaseRuntimeClasspath \
+            :easel:dependencies --configuration releaseRuntimeClasspath \
+            "${options[@]}"
+          ./gradlew :app:dependencies --configuration debugRuntimeClasspath \
+            :easel:dependencies --configuration debugRuntimeClasspath \
+            "${options[@]}"
+
+      - name: Generate independent published-AAR consumer
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+          from textwrap import dedent
+          import xml.etree.ElementTree as ET
+          from zipfile import ZipFile
+
+          producer = Path(os.environ["GITHUB_WORKSPACE"])
+          consumer = Path(os.environ["CONSUMER_DIR"])
+          repository = Path(os.environ["MAVEN_REPO"])
+          publications = []
+          minimums = []
+          ns = {"m": "http://maven.apache.org/POM/4.0.0"}
+          for pom in sorted(repository.rglob("*.pom")):
+              document = ET.parse(pom).getroot()
+              if document.findtext("m:packaging", namespaces=ns) != "aar":
+                  continue
+              gav = tuple(
+                  document.findtext(f"m:{field}", "", ns).strip()
+                  for field in ("groupId", "artifactId", "version")
+              )
+              assert all(re.fullmatch(r"[A-Za-z0-9_.-]+", part) for part in gav), \
+                  f"Invalid publication coordinates: {pom.name}"
+              with ZipFile(pom.with_suffix(".aar")) as aar:
+                  manifest = ET.fromstring(aar.read("AndroidManifest.xml"))
+              uses_sdk = manifest.find("uses-sdk")
+              assert uses_sdk is not None, f"Missing published uses-sdk: {pom.name}"
+              minimums.append(int(uses_sdk.attrib[
+                  "{http://schemas.android.com/apk/res/android}minSdkVersion"
+              ]))
+              publications.append(gav)
+          assert publications, "No staged AAR publications found"
+
+          def write(name, text):
+              target = consumer / name
+              target.parent.mkdir(parents=True, exist_ok=True)
+              target.write_text(dedent(text).lstrip(), encoding="utf-8")
+
+          (consumer / "gradle").mkdir()
+          shutil.copyfile(producer / "gradle/libs.versions.toml", consumer / "gradle/libs.versions.toml")
+          modules = "\n                ".join(
+              f"includeModule({json.dumps(group)}, {json.dumps(artifact)})"
+              for group, artifact, version in publications
+          )
+          dependencies = "\n    ".join(
+              f"implementation({json.dumps(':'.join(gav))})" for gav in publications
+          )
+          write("settings.gradle.kts", dedent("""
+              pluginManagement {
+                  repositories {
+                      google()
+                      mavenCentral()
+                      gradlePluginPortal()
+                  }
+              }
+              dependencyResolutionManagement {
+                  repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+                  repositories {
+                      // Require this run's POM/AAR; never fall back to a public copy.
+                      exclusiveContent {
+                          forRepository {
+                              maven {
+                                  url = uri(System.getenv("MAVEN_REPO"))
+                                  metadataSources {
+                                      mavenPom()
+                                      ignoreGradleMetadataRedirection()
+                                  }
+                              }
+                          }
+                          filter {
+                              @MODULES@
+                          }
+                      }
+                      google()
+                      mavenCentral()
+                  }
+              }
+              rootProject.name = "easel-publication-consumer"
+          """).replace("@MODULES@", modules))
+          write("build.gradle.kts", dedent("""
+              plugins {
+                  alias(libs.plugins.android.application)
+                  alias(libs.plugins.kotlinJvm) apply false
+              }
+              android {
+                  namespace = "ci.easel.consumer"
+                  compileSdk {
+                      version = release(libs.versions.compileSdk.get().toInt()) {
+                          minorApiLevel = libs.versions.compileSdkMinor.get().toInt()
+                      }
+                  }
+                  defaultConfig {
+                      applicationId = "ci.easel.consumer"
+                      minSdk = @MIN_SDK@
+                      targetSdk = libs.versions.targetSdk.get().toInt()
+                      versionCode = 1
+                      versionName = "1.0"
+                  }
+                  compileOptions {
+                      sourceCompatibility = JavaVersion.VERSION_17
+                      targetCompatibility = JavaVersion.VERSION_17
+                  }
+              }
+              java {
+                  toolchain {
+                      languageVersion.set(JavaLanguageVersion.of(17))
+                  }
+              }
+              dependencies {
+                  @DEPENDENCIES@
+              }
+          """).replace("@MIN_SDK@", str(max(minimums))).replace("@DEPENDENCIES@", dependencies))
+          write("gradle.properties", """
+              org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+              android.useAndroidX=true
+          """)
+          write("src/main/AndroidManifest.xml", "<manifest><application /></manifest>\n")
+          write("src/main/java/ci/easel/consumer/JavaProbe.java", """
+              package ci.easel.consumer;
+
+              public final class JavaProbe {
+                  public static int adjustAlpha(int color) {
+                      return com.commit451.easel.Easel.INSTANCE.adjustAlpha(color, 0.5f);
+                  }
+              }
+          """)
+          write("src/main/kotlin/ci/easel/consumer/KotlinProbe.kt", """
+              package ci.easel.consumer
+
+              import androidx.appcompat.widget.SwitchCompat
+              import com.commit451.easel.Easel
+              import com.commit451.easel.tint
+
+              fun probe(view: SwitchCompat, color: Int): Int {
+                  view.tint(color, color)
+                  return Easel.adjustAlpha(color, 0.5f)
+              }
+          """)
+          print(f"Consumer: staged AARs={len(publications)}, minSdk={max(minimums)}")
+          PY
+
+      - name: Assemble independent consumer and log dependency selection
+        run: |
+          "$GITHUB_WORKSPACE/gradlew" --project-dir "$CONSUMER_DIR" \
+            buildEnvironment dependencies --configuration debugRuntimeClasspath assembleDebug \
+            --warning-mode all \
+            -Dmaven.repo.local="$MAVEN_REPO" \
+            -Dorg.gradle.java.installations.paths="${JAVA_HOME_17_X64},${JAVA_HOME}"
+
+      - name: Summarize test and lint XML
+        if: ${{ always() }}
+        run: |
+          python3 - <<'PY'
+          from collections import Counter
+          import os
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          root = Path(os.environ["GITHUB_WORKSPACE"])
+          tests = sorted(root.glob("*/build/test-results/**/TEST-*.xml"))
+          totals = Counter()
+          for path in tests:
+              for suite in ET.parse(path).iter("testsuite"):
+                  if suite.find("testsuite") is None:
+                      for key in ("tests", "failures", "errors", "skipped"):
+                          totals[key] += int(suite.get(key, "0"))
+          executed = totals["tests"] - totals["skipped"]
+          print(f"Tests: reports={len(tests)}, tests={totals['tests']}, executed={executed}, "
+                f"skipped={totals['skipped']}, failures={totals['failures']}, errors={totals['errors']}")
+          if executed == 0:
+              print("Tests: none executed (zero tests/NO-SOURCE or all skipped); not a passing suite")
+
+          lint_reports = sorted(root.glob("*/build/reports/lint-results*.xml"))
+          issues = Counter()
+          for path in lint_reports:
+              issues.update(issue.get("severity") for issue in ET.parse(path).iter("issue"))
+          expected = {root / module / "build/reports/lint-results-release.xml" for module in ("app", "easel")}
+          missing = expected - set(lint_reports)
+          print(f"Lint: reports={len(lint_reports)}, missing_release_reports={len(missing)}, "
+                f"errors={issues['Error']}, fatal={issues['Fatal']}, warnings={issues['Warning']}")
+          assert totals["failures"] == totals["errors"] == 0, "Test failures/errors found"
+          assert issues["Error"] == issues["Fatal"] == 0, "Lint Error/Fatal issues found"
+          assert not missing, "Missing release lint XML: " + ", ".join(
+              str(path.relative_to(root)) for path in sorted(missing)
+          )
+          PY
